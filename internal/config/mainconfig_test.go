@@ -50,7 +50,7 @@ func TestReadMainConfig(t *testing.T) {
 func TestReadMainConfigRelativePaths(t *testing.T) {
 	// Create a temp config with relative paths
 	dir := t.TempDir()
-	content := "log_file=var/nagios.log\ncfg_file=objects/hosts.cfg\n"
+	content := "log_file=var/nagios.log\ncfg_file=objects/hosts.cfg\nnotification_startup_grace_period=900\n"
 	cfgPath := filepath.Join(dir, "nagios.cfg")
 	if err := os.WriteFile(cfgPath, []byte(content), 0644); err != nil {
 		t.Fatal(err)
@@ -62,6 +62,51 @@ func TestReadMainConfigRelativePaths(t *testing.T) {
 	expected := filepath.Join(dir, "var/nagios.log")
 	if cfg.LogFile != expected {
 		t.Errorf("expected log_file=%q, got %q", expected, cfg.LogFile)
+	}
+	if cfg.NotificationStartupGracePeriod != 900 {
+		t.Errorf("expected notification_startup_grace_period=900, got %d", cfg.NotificationStartupGracePeriod)
+	}
+}
+
+func TestReadMainConfigStartupGraceEnvironmentOverride(t *testing.T) {
+	t.Setenv("GOGIOS_NOTIFICATION_STARTUP_GRACE_PERIOD_SECONDS", "1200")
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "nagios.cfg")
+	if err := os.WriteFile(cfgPath, []byte("notification_startup_grace_period=900\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := ReadMainConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadMainConfig failed: %v", err)
+	}
+	if cfg.NotificationStartupGracePeriod != 1200 {
+		t.Fatalf("startup grace = %d, want environment override 1200", cfg.NotificationStartupGracePeriod)
+	}
+}
+
+func TestReadMainConfigRejectsNegativeStartupGraceEnvironmentOverride(t *testing.T) {
+	t.Setenv("GOGIOS_NOTIFICATION_STARTUP_GRACE_PERIOD_SECONDS", "-1")
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "nagios.cfg")
+	if err := os.WriteFile(cfgPath, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ReadMainConfig(cfgPath); err == nil {
+		t.Fatal("expected negative startup grace override to fail")
+	}
+}
+
+func TestReadMainConfigRejectsNegativeStartupGraceDirective(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "nagios.cfg")
+	if err := os.WriteFile(cfgPath, []byte("notification_startup_grace_period=-1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ReadMainConfig(cfgPath); err == nil {
+		t.Fatal("expected negative startup grace directive to fail")
 	}
 }
 

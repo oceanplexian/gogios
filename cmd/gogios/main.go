@@ -459,6 +459,14 @@ func runDaemon(configFile string, daemonMode bool, verbosity int) {
 
 	// Notification engine
 	notifEngine := notify.NewNotificationEngine(globalState, store, nagLogger)
+	var notificationGraceUntil time.Time
+	if mainCfg.NotificationStartupGracePeriod > 0 {
+		graceDuration := time.Duration(mainCfg.NotificationStartupGracePeriod) * time.Second
+		notificationGraceUntil = globalState.ProgramStart.Add(graceDuration)
+		notifEngine.SetStartupGraceUntil(notificationGraceUntil)
+		nagLogger.Log("Notification startup grace active for %s (until %s); checks and state processing remain enabled",
+			graceDuration, notificationGraceUntil.Format(time.RFC3339))
+	}
 
 	// Status writer
 	statusWriter := &status.StatusWriter{
@@ -931,6 +939,18 @@ func runDaemon(configFile string, daemonMode bool, verbosity int) {
 	}
 
 	nagLogger.Log("Gogios ready. Entering main event loop.")
+
+	if !notificationGraceUntil.IsZero() {
+		go func() {
+			if wait := time.Until(notificationGraceUntil); wait > 0 {
+				timer := time.NewTimer(wait)
+				defer timer.Stop()
+				<-timer.C
+			}
+			triggered := notifEngine.NotifyCurrentProblems()
+			nagLogger.Log("Notification startup grace expired; evaluated current HARD problems and triggered %d notifications", triggered)
+		}()
+	}
 
 	// --- Signal handling ---
 	sigCh := make(chan os.Signal, 1)

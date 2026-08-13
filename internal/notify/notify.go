@@ -16,11 +16,12 @@ type Logger interface {
 
 // NotificationEngine handles all notification logic.
 type NotificationEngine struct {
-	GlobalState *objects.GlobalState
-	Store       *objects.ObjectStore
-	Logger      Logger
-	CmdExecutor *CommandExecutor
-	nextNotifID atomic.Uint64
+	GlobalState       *objects.GlobalState
+	Store             *objects.ObjectStore
+	Logger            Logger
+	CmdExecutor       *CommandExecutor
+	nextNotifID       atomic.Uint64
+	startupGraceUntil time.Time
 }
 
 // NewNotificationEngine creates a new notification engine.
@@ -41,6 +42,50 @@ func (ne *NotificationEngine) SetNextNotificationID(id uint64) {
 // NextNotificationID returns the current next notification ID.
 func (ne *NotificationEngine) NextNotificationID() uint64 {
 	return ne.nextNotifID.Load()
+}
+
+// SetStartupGraceUntil suppresses all non-forced notifications until the
+// supplied deadline. Checks, state transitions, event handlers, status data,
+// and Livestatus remain fully active during the grace window.
+func (ne *NotificationEngine) SetStartupGraceUntil(deadline time.Time) {
+	ne.startupGraceUntil = deadline
+}
+
+func (ne *NotificationEngine) inStartupGrace(now time.Time) bool {
+	return !ne.startupGraceUntil.IsZero() && now.Before(ne.startupGraceUntil)
+}
+
+// NotifyCurrentProblems re-evaluates every current HARD problem when the
+// startup grace window expires. Problems that recovered during startup are no
+// longer present and therefore remain silent. The ordinary viability filters
+// still suppress acknowledged problems, downtimes, dependencies, disabled
+// notifications, and services whose host is down.
+func (ne *NotificationEngine) NotifyCurrentProblems() int {
+	if ne.Store == nil {
+		return 0
+	}
+
+	ne.Store.Mu.Lock()
+	defer ne.Store.Mu.Unlock()
+
+	triggered := 0
+	for _, host := range ne.Store.Hosts {
+		if host.CurrentState == objects.HostUp || host.StateType != objects.StateTypeHard {
+			continue
+		}
+		if ne.HostNotification(host, objects.NotificationNormal, "", "", 0) == 0 {
+			triggered++
+		}
+	}
+	for _, svc := range ne.Store.Services {
+		if svc.CurrentState == objects.ServiceOK || svc.StateType != objects.StateTypeHard {
+			continue
+		}
+		if ne.ServiceNotification(svc, objects.NotificationNormal, "", "", 0) == 0 {
+			triggered++
+		}
+	}
+	return triggered
 }
 
 func (ne *NotificationEngine) log(format string, args ...interface{}) {
@@ -175,6 +220,13 @@ func (ne *NotificationEngine) checkServiceNotificationViability(svc *objects.Ser
 
 	// 2. Global notifications disabled
 	if ne.GlobalState != nil && !ne.GlobalState.EnableNotifications {
+		return 1
+	}
+
+	// A cold cluster boot can bring Nagios back before Kubernetes, storage,
+	// networking, and their producers have converged. Keep all state visible,
+	// but hold automatic notifications until the configured startup deadline.
+	if ne.inStartupGrace(time.Now()) {
 		return 1
 	}
 
@@ -331,6 +383,10 @@ func (ne *NotificationEngine) checkHostNotificationViability(hst *objects.Host, 
 	}
 
 	if ne.GlobalState != nil && !ne.GlobalState.EnableNotifications {
+		return 1
+	}
+
+	if ne.inStartupGrace(time.Now()) {
 		return 1
 	}
 

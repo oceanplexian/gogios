@@ -66,6 +66,80 @@ func TestServiceNotification_GlobalDisabled(t *testing.T) {
 	}
 }
 
+func TestStartupGraceBlocksAutomaticButNotForcedNotifications(t *testing.T) {
+	ne := newTestEngine()
+	ne.SetStartupGraceUntil(time.Now().Add(time.Minute))
+	host := &objects.Host{
+		Name:                 "h1",
+		CurrentState:         objects.HostUp,
+		StateType:            objects.StateTypeHard,
+		NotificationsEnabled: true,
+	}
+	svc := &objects.Service{
+		Host:                 host,
+		NotificationsEnabled: true,
+		CurrentState:         objects.ServiceCritical,
+		StateType:            objects.StateTypeHard,
+		NotificationOptions:  objects.OptCritical,
+	}
+
+	if ne.checkServiceNotificationViability(svc, objects.NotificationNormal, 0) == 0 {
+		t.Fatal("automatic notification passed during startup grace")
+	}
+	if ne.checkServiceNotificationViability(svc, objects.NotificationNormal, objects.NotificationOptionForced) != 0 {
+		t.Fatal("forced notification must bypass startup grace")
+	}
+
+	ne.SetStartupGraceUntil(time.Now().Add(-time.Second))
+	if ne.checkServiceNotificationViability(svc, objects.NotificationNormal, 0) != 0 {
+		t.Fatal("automatic notification remained blocked after startup grace")
+	}
+}
+
+func TestNotifyCurrentProblemsAfterStartupGrace(t *testing.T) {
+	ne := newTestEngine()
+	contact := &objects.Contact{
+		Name:                        "admin",
+		ServiceNotificationsEnabled: true,
+		ServiceNotificationOptions:  objects.OptCritical | objects.OptRecovery,
+		ServiceNotificationCommands: []*objects.Command{{Name: "notify", CommandLine: "true"}},
+	}
+	host := &objects.Host{Name: "h1", CurrentState: objects.HostUp, StateType: objects.StateTypeHard}
+	persistent := &objects.Service{
+		Host:                 host,
+		Description:          "persistent",
+		CurrentState:         objects.ServiceCritical,
+		StateType:            objects.StateTypeHard,
+		NotificationsEnabled: true,
+		NotificationOptions:  objects.OptCritical | objects.OptRecovery,
+		NotificationInterval: 60,
+		Contacts:             []*objects.Contact{contact},
+	}
+	recovered := &objects.Service{
+		Host:                 host,
+		Description:          "recovered",
+		CurrentState:         objects.ServiceOK,
+		StateType:            objects.StateTypeHard,
+		NotificationsEnabled: true,
+		NotificationOptions:  objects.OptCritical | objects.OptRecovery,
+		Contacts:             []*objects.Contact{contact},
+	}
+	_ = ne.Store.AddHost(host)
+	_ = ne.Store.AddService(persistent)
+	_ = ne.Store.AddService(recovered)
+
+	ne.SetStartupGraceUntil(time.Now().Add(-time.Second))
+	if got := ne.NotifyCurrentProblems(); got != 1 {
+		t.Fatalf("triggered notifications = %d, want 1", got)
+	}
+	if persistent.CurrentNotificationNumber != 1 {
+		t.Fatalf("persistent problem notification number = %d, want 1", persistent.CurrentNotificationNumber)
+	}
+	if recovered.CurrentNotificationNumber != 0 {
+		t.Fatalf("recovered service notification number = %d, want 0", recovered.CurrentNotificationNumber)
+	}
+}
+
 func TestServiceNotification_SoftStateBlocked(t *testing.T) {
 	ne := newTestEngine()
 	svc := &objects.Service{

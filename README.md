@@ -645,7 +645,13 @@ Gogios supports the full `nagios.cfg` directive set. If you've written a `nagios
 `use_syslog` `log_notifications` `log_service_retries` `log_host_retries` `log_event_handlers` `log_external_commands` `log_passive_checks` `log_initial_states` `log_current_states` `log_rotation_method` `debug_level` `debug_verbosity`
 
 ### Check Execution
-`service_check_timeout` `host_check_timeout` `event_handler_timeout` `notification_timeout` `max_concurrent_checks` `execute_service_checks` `execute_host_checks` `accept_passive_service_checks` `accept_passive_host_checks`
+`service_check_timeout` `host_check_timeout` `event_handler_timeout` `notification_timeout` `notification_startup_grace_period` `max_concurrent_checks` `execute_service_checks` `execute_host_checks` `accept_passive_service_checks` `accept_passive_host_checks`
+
+`notification_startup_grace_period` is measured in seconds and can be
+overridden at runtime with `GOGIOS_NOTIFICATION_STARTUP_GRACE_PERIOD_SECONDS`.
+During the window Gogios continues checking and publishing state, but holds
+non-forced notifications. When the window expires, it notifies only on HARD
+problems that remain active.
 
 ### Scheduling
 `interval_length` `service_inter_check_delay_method` `host_inter_check_delay_method` `service_interleave_factor` `max_service_check_spread` `max_host_check_spread` `check_result_reaper_frequency` `auto_reschedule_checks`

@@ -11,21 +11,21 @@ import (
 
 type MainConfig struct {
 	// File paths
-	LogFile              string
-	CfgFiles             []string
-	CfgDirs              []string
-	ResourceFiles        []string
-	StatusFile           string
-	StateRetentionFile   string
-	ObjectCacheFile      string
-	PrecachedObjectFile  string
-	TempFile             string
-	TempPath             string
-	CheckResultPath      string
-	LockFile             string
-	LogArchivePath       string
-	CommandFile          string
-	DebugFile            string
+	LogFile             string
+	CfgFiles            []string
+	CfgDirs             []string
+	ResourceFiles       []string
+	StatusFile          string
+	StateRetentionFile  string
+	ObjectCacheFile     string
+	PrecachedObjectFile string
+	TempFile            string
+	TempPath            string
+	CheckResultPath     string
+	LockFile            string
+	LogArchivePath      string
+	CommandFile         string
+	DebugFile           string
 
 	// Permissions
 	NagiosUser  string
@@ -48,64 +48,65 @@ type MainConfig struct {
 	MaxDebugFileSize    uint64
 
 	// Check execution
-	ServiceCheckTimeout      int
-	ServiceCheckTimeoutState byte // o/w/c/u
-	HostCheckTimeout         int
-	EventHandlerTimeout      int
-	NotificationTimeout      int
-	OCSPTimeout              int
-	OCHPTimeout              int
-	PerfdataTimeout          int
-	MaxConcurrentChecks      int
-	MaxCheckResultFileAge    uint64
-	CheckWorkers             int
+	ServiceCheckTimeout            int
+	ServiceCheckTimeoutState       byte // o/w/c/u
+	HostCheckTimeout               int
+	EventHandlerTimeout            int
+	NotificationTimeout            int
+	NotificationStartupGracePeriod int // Gogios extension: suppress automatic notifications after process start (seconds)
+	OCSPTimeout                    int
+	OCHPTimeout                    int
+	PerfdataTimeout                int
+	MaxConcurrentChecks            int
+	MaxCheckResultFileAge          uint64
+	CheckWorkers                   int
 
 	// Scheduling
-	IntervalLength                int
-	ServiceInterCheckDelayMethod  string
-	HostInterCheckDelayMethod     string
-	ServiceInterleaveFactor       string
-	MaxServiceCheckSpread         int
-	MaxHostCheckSpread            int
-	CheckResultReaperFrequency    int
-	MaxCheckResultReaperTime      int
-	AutoRescheduleChecks          bool
-	AutoReschedulingInterval      int
-	AutoReschedulingWindow        int
+	IntervalLength               int
+	ServiceInterCheckDelayMethod string
+	HostInterCheckDelayMethod    string
+	ServiceInterleaveFactor      string
+	MaxServiceCheckSpread        int
+	MaxHostCheckSpread           int
+	CheckResultReaperFrequency   int
+	MaxCheckResultReaperTime     int
+	AutoRescheduleChecks         bool
+	AutoReschedulingInterval     int
+	AutoReschedulingWindow       int
 
 	// State management
-	RetainStateInformation                bool
-	RetentionUpdateInterval               int
-	UseRetainedProgramState               bool
-	UseRetainedSchedulingInfo             bool
-	RetentionSchedulingHorizon            int
-	StatusUpdateInterval                  int
-	AdditionalFreshnessLatency            int
-	RetainedHostAttributeMask             uint64
-	RetainedServiceAttributeMask          uint64
-	RetainedProcessHostAttributeMask      uint64
-	RetainedProcessServiceAttributeMask   uint64
-	RetainedContactHostAttributeMask      uint64
-	RetainedContactServiceAttributeMask   uint64
+	RetainStateInformation              bool
+	RetentionUpdateInterval             int
+	UseRetainedProgramState             bool
+	UseRetainedSchedulingInfo           bool
+	RetentionSchedulingHorizon          int
+	StatusUpdateInterval                int
+	AdditionalFreshnessLatency          int
+	RetainedHostAttributeMask           uint64
+	RetainedServiceAttributeMask        uint64
+	RetainedProcessHostAttributeMask    uint64
+	RetainedProcessServiceAttributeMask uint64
+	RetainedContactHostAttributeMask    uint64
+	RetainedContactServiceAttributeMask uint64
 
 	// Feature toggles
-	ExecuteServiceChecks                      bool
-	AcceptPassiveServiceChecks                bool
-	ExecuteHostChecks                         bool
-	AcceptPassiveHostChecks                   bool
-	EnableEventHandlers                       bool
-	EnableNotifications                       bool
-	EnableFlapDetection                       bool
-	ProcessPerformanceData                    bool
-	ObsessOverServices                        bool
-	ObsessOverHosts                           bool
-	CheckForOrphanedServices                  bool
-	CheckForOrphanedHosts                     bool
-	CheckServiceFreshness                     bool
-	CheckHostFreshness                        bool
-	CheckExternalCommands                     bool
-	CheckForUpdates                           bool
-	BareUpdateCheck                           bool
+	ExecuteServiceChecks       bool
+	AcceptPassiveServiceChecks bool
+	ExecuteHostChecks          bool
+	AcceptPassiveHostChecks    bool
+	EnableEventHandlers        bool
+	EnableNotifications        bool
+	EnableFlapDetection        bool
+	ProcessPerformanceData     bool
+	ObsessOverServices         bool
+	ObsessOverHosts            bool
+	CheckForOrphanedServices   bool
+	CheckForOrphanedHosts      bool
+	CheckServiceFreshness      bool
+	CheckHostFreshness         bool
+	CheckExternalCommands      bool
+	CheckForUpdates            bool
+	BareUpdateCheck            bool
 
 	// Freshness
 	ServiceFreshnessCheckInterval int
@@ -118,14 +119,14 @@ type MainConfig struct {
 	HighHostFlapThreshold    float64
 
 	// Host checking
-	UseAggressiveHostChecking              bool
-	CachedHostCheckHorizon                 uint64
-	CachedServiceCheckHorizon              uint64
-	EnablePredictiveHostDependencyChecks   bool
+	UseAggressiveHostChecking               bool
+	CachedHostCheckHorizon                  uint64
+	CachedServiceCheckHorizon               uint64
+	EnablePredictiveHostDependencyChecks    bool
 	EnablePredictiveServiceDependencyChecks bool
-	SoftStateDependencies                  bool
-	TranslatePassiveHostChecks             bool
-	PassiveHostChecksAreSoft               bool
+	SoftStateDependencies                   bool
+	TranslatePassiveHostChecks              bool
+	PassiveHostChecksAreSoft                bool
 
 	// Commands
 	GlobalHostEventHandler    string
@@ -134,20 +135,20 @@ type MainConfig struct {
 	OCHPCommand               string
 
 	// Performance data
-	HostPerfdataCommand                  string
-	ServicePerfdataCommand               string
-	HostPerfdataFile                     string
-	ServicePerfdataFile                  string
-	HostPerfdataFileTemplate             string
-	ServicePerfdataFileTemplate          string
-	HostPerfdataFileMode                 byte
-	ServicePerfdataFileMode              byte
-	HostPerfdataFileProcessingInterval   uint64
+	HostPerfdataCommand                   string
+	ServicePerfdataCommand                string
+	HostPerfdataFile                      string
+	ServicePerfdataFile                   string
+	HostPerfdataFileTemplate              string
+	ServicePerfdataFileTemplate           string
+	HostPerfdataFileMode                  byte
+	ServicePerfdataFileMode               byte
+	HostPerfdataFileProcessingInterval    uint64
 	ServicePerfdataFileProcessingInterval uint64
-	HostPerfdataFileProcessingCommand    string
-	ServicePerfdataFileProcessingCommand string
-	HostPerfdataProcessEmptyResults      bool
-	ServicePerfdataProcessEmptyResults   bool
+	HostPerfdataFileProcessingCommand     string
+	ServicePerfdataFileProcessingCommand  string
+	HostPerfdataProcessEmptyResults       bool
+	ServicePerfdataProcessEmptyResults    bool
 
 	// Misc
 	DateFormat                    string
@@ -173,16 +174,16 @@ type MainConfig struct {
 	LivestatusTCP                 string
 
 	// NRDP Relay (Gogios extension)
-	NRDPListen         string // listen address, e.g. ":5668"
-	NRDPPath           string // URL path, default "/nrdp/"
-	NRDPTokenHash      string // bcrypt hash of accepted token
+	NRDPListen                  string // listen address, e.g. ":5668"
+	NRDPPath                    string // URL path, default "/nrdp/"
+	NRDPTokenHash               string // bcrypt hash of accepted token
 	NRDPDynamicEnabled          bool   // auto-register hosts/services from NRDP submissions
 	NRDPDynamicTTL              int    // seconds before stale dynamic objects are pruned (default 86400)
 	NRDPDynamicPrune            int    // seconds between prune runs (default 600)
 	NRDPDynamicHostCheckCommand string // check command for dynamic hosts (default "check-host-alive", empty=passive only)
 	NRDPDynamicConfigFile       string // persistent .cfg file with all dynamic hosts/services; empty=disabled (default /opt/nagios/etc/dynamic/nrdp_generated.cfg)
-	NRDPSSLCert        string // TLS certificate file
-	NRDPSSLKey         string // TLS key file
+	NRDPSSLCert                 string // TLS certificate file
+	NRDPSSLKey                  string // TLS key file
 
 	// For resolving relative paths
 	basedir string
@@ -191,69 +192,69 @@ type MainConfig struct {
 func NewMainConfig() *MainConfig {
 	return &MainConfig{
 		// Defaults matching Nagios
-		UseSyslog:           true,
-		LogNotifications:    true,
-		LogServiceRetries:   true,
-		LogHostRetries:      true,
-		LogEventHandlers:    true,
-		LogExternalCommands: true,
-		LogPassiveChecks:    true,
-		LogInitialStates:    false,
-		LogCurrentStates:    true,
-		LogRotationMethod:   'd',
-		MaxLogFileSize:      100 * 1024 * 1024, // 100MB
-		ServiceCheckTimeout: 60,
-		HostCheckTimeout:    30,
-		EventHandlerTimeout: 30,
-		NotificationTimeout: 30,
-		OCSPTimeout:         15,
-		OCHPTimeout:         15,
-		IntervalLength:      60,
-		ServiceInterCheckDelayMethod: "s",
-		HostInterCheckDelayMethod:    "s",
-		ServiceInterleaveFactor:      "s",
-		MaxServiceCheckSpread:        30,
-		MaxHostCheckSpread:           30,
-		CheckResultReaperFrequency:   10,
-		MaxCheckResultReaperTime:     30,
-		RetainStateInformation:       true,
-		RetentionUpdateInterval:      60,
-		UseRetainedProgramState:      true,
-		StatusUpdateInterval:         10,
-		RetentionSchedulingHorizon:   900,
-		AdditionalFreshnessLatency:   15,
-		ExecuteServiceChecks:         true,
-		AcceptPassiveServiceChecks:   true,
-		ExecuteHostChecks:            true,
-		AcceptPassiveHostChecks:      true,
-		EnableEventHandlers:          true,
-		EnableNotifications:          true,
-		CheckForOrphanedServices:     true,
-		CheckForOrphanedHosts:        true,
-		CheckExternalCommands:        true,
-		CheckForUpdates:              true,
-		ServiceFreshnessCheckInterval: 60,
-		HostFreshnessCheckInterval:    60,
-		LowServiceFlapThreshold:      25.0,
-		HighServiceFlapThreshold:     50.0,
-		LowHostFlapThreshold:         25.0,
-		HighHostFlapThreshold:        50.0,
-		CachedHostCheckHorizon:       15,
-		CachedServiceCheckHorizon:    15,
-		EnablePredictiveHostDependencyChecks:   true,
+		UseSyslog:                               true,
+		LogNotifications:                        true,
+		LogServiceRetries:                       true,
+		LogHostRetries:                          true,
+		LogEventHandlers:                        true,
+		LogExternalCommands:                     true,
+		LogPassiveChecks:                        true,
+		LogInitialStates:                        false,
+		LogCurrentStates:                        true,
+		LogRotationMethod:                       'd',
+		MaxLogFileSize:                          100 * 1024 * 1024, // 100MB
+		ServiceCheckTimeout:                     60,
+		HostCheckTimeout:                        30,
+		EventHandlerTimeout:                     30,
+		NotificationTimeout:                     30,
+		OCSPTimeout:                             15,
+		OCHPTimeout:                             15,
+		IntervalLength:                          60,
+		ServiceInterCheckDelayMethod:            "s",
+		HostInterCheckDelayMethod:               "s",
+		ServiceInterleaveFactor:                 "s",
+		MaxServiceCheckSpread:                   30,
+		MaxHostCheckSpread:                      30,
+		CheckResultReaperFrequency:              10,
+		MaxCheckResultReaperTime:                30,
+		RetainStateInformation:                  true,
+		RetentionUpdateInterval:                 60,
+		UseRetainedProgramState:                 true,
+		StatusUpdateInterval:                    10,
+		RetentionSchedulingHorizon:              900,
+		AdditionalFreshnessLatency:              15,
+		ExecuteServiceChecks:                    true,
+		AcceptPassiveServiceChecks:              true,
+		ExecuteHostChecks:                       true,
+		AcceptPassiveHostChecks:                 true,
+		EnableEventHandlers:                     true,
+		EnableNotifications:                     true,
+		CheckForOrphanedServices:                true,
+		CheckForOrphanedHosts:                   true,
+		CheckExternalCommands:                   true,
+		CheckForUpdates:                         true,
+		ServiceFreshnessCheckInterval:           60,
+		HostFreshnessCheckInterval:              60,
+		LowServiceFlapThreshold:                 25.0,
+		HighServiceFlapThreshold:                50.0,
+		LowHostFlapThreshold:                    25.0,
+		HighHostFlapThreshold:                   50.0,
+		CachedHostCheckHorizon:                  15,
+		CachedServiceCheckHorizon:               15,
+		EnablePredictiveHostDependencyChecks:    true,
 		EnablePredictiveServiceDependencyChecks: true,
-		DateFormat:            "us",
-		EnableEnvironmentMacros: true,
-		FreeChildProcessMemory:  -1,
-		ChildProcessesForkTwice: -1,
-		TimeChangeThreshold:     900,
-		HostPerfdataFileMode:    'a',
-		ServicePerfdataFileMode: 'a',
-		NRDPPath:                "/nrdp/",
-		NRDPDynamicTTL:              86400,
-		NRDPDynamicPrune:            600,
-		NRDPDynamicHostCheckCommand: "", // empty = passive only; avoids fping storms for NRDP-registered hosts
-		NRDPDynamicConfigFile:       "/opt/nagios/etc/dynamic/nrdp_generated.cfg",
+		DateFormat:                              "us",
+		EnableEnvironmentMacros:                 true,
+		FreeChildProcessMemory:                  -1,
+		ChildProcessesForkTwice:                 -1,
+		TimeChangeThreshold:                     900,
+		HostPerfdataFileMode:                    'a',
+		ServicePerfdataFileMode:                 'a',
+		NRDPPath:                                "/nrdp/",
+		NRDPDynamicTTL:                          86400,
+		NRDPDynamicPrune:                        600,
+		NRDPDynamicHostCheckCommand:             "", // empty = passive only; avoids fping storms for NRDP-registered hosts
+		NRDPDynamicConfigFile:                   "/opt/nagios/etc/dynamic/nrdp_generated.cfg",
 	}
 }
 
@@ -295,6 +296,14 @@ func ReadMainConfig(path string) (*MainConfig, error) {
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	if val, ok := os.LookupEnv("GOGIOS_NOTIFICATION_STARTUP_GRACE_PERIOD_SECONDS"); ok {
+		if err := setInt(&cfg.NotificationStartupGracePeriod, val); err != nil {
+			return nil, fmt.Errorf("GOGIOS_NOTIFICATION_STARTUP_GRACE_PERIOD_SECONDS: %w", err)
+		}
+	}
+	if cfg.NotificationStartupGracePeriod < 0 {
+		return nil, fmt.Errorf("notification startup grace period must be non-negative")
 	}
 	return cfg, nil
 }
@@ -521,6 +530,8 @@ func (c *MainConfig) setDirective(key, val string) error {
 		return setInt(&c.EventHandlerTimeout, val)
 	case "notification_timeout":
 		return setInt(&c.NotificationTimeout, val)
+	case "notification_startup_grace_period":
+		return setInt(&c.NotificationStartupGracePeriod, val)
 	case "ocsp_timeout":
 		return setInt(&c.OCSPTimeout, val)
 	case "ochp_timeout":
