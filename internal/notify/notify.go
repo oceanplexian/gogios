@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -702,6 +703,27 @@ func (ne *NotificationEngine) createHostNotificationList(hst *objects.Host, opti
 	return contacts
 }
 
+// timeMacros returns the date/time macros every notification command may use.
+//
+// These must be in the map even though nothing here needs them internally: a
+// macro that is absent is not expanded, and ExpandMacros leaves the literal
+// text "$TIMET$" in the command line. /bin/sh then reduces "$TIMET$" to a bare
+// "$" (undefined variable, trailing literal dollar), which the receiving
+// notification helper cannot parse. notify-bridge turned that into timestamp 0,
+// so every ticket nagios-bridge opened from a notification claimed
+// "First seen: 1970-01-01T00:00:00Z" and the board lost all duration and
+// recurrence age. Cards opened by the bridge's own catchup poller stamped
+// time.Now() and looked fine, which is why only some cards were wrong.
+func timeMacros(now time.Time) map[string]string {
+	return map[string]string{
+		"TIMET":         strconv.FormatInt(now.Unix(), 10),
+		"LONGDATETIME":  now.Format("Mon Jan 02 15:04:05 MST 2006"),
+		"SHORTDATETIME": now.Format("01-02-2006 15:04:05"),
+		"DATE":          now.Format("01-02-2006"),
+		"TIME":          now.Format("15:04:05"),
+	}
+}
+
 func (ne *NotificationEngine) notifyContactOfService(contact *objects.Contact, svc *objects.Service, ntype int, typeName, author, data string) {
 	for _, cmd := range contact.ServiceNotificationCommands {
 		macros := map[string]string{
@@ -721,6 +743,9 @@ func (ne *NotificationEngine) notifyContactOfService(contact *objects.Contact, s
 			"LONGSERVICEOUTPUT":   svc.LongPluginOutput,
 			"NOTIFICATIONAUTHOR":  author,
 			"NOTIFICATIONCOMMENT": data,
+		}
+		for k, v := range timeMacros(time.Now()) {
+			macros[k] = v
 		}
 		cmdLine := ExpandMacros(cmd.CommandLine, macros)
 		// Log notification
@@ -753,6 +778,9 @@ func (ne *NotificationEngine) notifyContactOfHost(contact *objects.Contact, hst 
 			"LONGHOSTOUTPUT":      hst.LongPluginOutput,
 			"NOTIFICATIONAUTHOR":  author,
 			"NOTIFICATIONCOMMENT": data,
+		}
+		for k, v := range timeMacros(time.Now()) {
+			macros[k] = v
 		}
 		cmdLine := ExpandMacros(cmd.CommandLine, macros)
 		logMsg := "HOST NOTIFICATION: " + contact.Name + ";" + hst.Name + ";" + typeName + ";" + cmd.Name + ";" + hst.PluginOutput

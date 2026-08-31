@@ -1,6 +1,10 @@
 package notify
 
 import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -465,5 +469,77 @@ func TestCreateNotificationList_Broadcast(t *testing.T) {
 	list := ne.createServiceNotificationList(svc, objects.NotificationOptionBroadcast)
 	if len(list) != 2 {
 		t.Errorf("expected 2 contacts with broadcast, got %d", len(list))
+	}
+}
+
+// TestNotification_ExpandsTimetMacro is a regression test for tickets stamped
+// "First seen: 1970-01-01T00:00:00Z".
+//
+// $TIMET$ was missing from the notification macro map, so ExpandMacros left it
+// verbatim in the command line. It is asserted end to end, through the real
+// /bin/sh the executor uses, because that shell is what made the omission
+// dangerous rather than merely visible: "$TIMET$" survives as a bare "$",
+// which looks like an argument instead of a missing one.
+func TestNotification_ExpandsTimetMacro(t *testing.T) {
+	for _, tc := range []struct{ name, macro string }{
+		{"timet", "$TIMET$"},
+		{"longdatetime", "$LONGDATETIME$"},
+		{"date", "$DATE$"},
+		{"time", "$TIME$"},
+		{"shortdatetime", "$SHORTDATETIME$"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "arg")
+			ne := newTestEngine()
+			ne.CmdExecutor = NewCommandExecutor(10 * time.Second)
+			host := &objects.Host{Name: "h1", CurrentState: objects.HostUp}
+			contact := &objects.Contact{
+				Name:                        "bridge",
+				ServiceNotificationsEnabled: true,
+				ServiceNotificationOptions:  objects.OptCritical,
+				ServiceNotificationCommands: []*objects.Command{{
+					Name:        "notify",
+					CommandLine: "printf '%s' \"" + tc.macro + "\" > " + out,
+				}},
+			}
+			svc := &objects.Service{
+				Host:                 host,
+				Description:          "HTTP",
+				CurrentState:         objects.ServiceCritical,
+				StateType:            objects.StateTypeHard,
+				NotificationsEnabled: true,
+				NotificationOptions:  objects.OptCritical,
+				Contacts:             []*objects.Contact{contact},
+			}
+
+			before := time.Now().Add(-time.Second).Unix()
+			ne.ServiceNotification(svc, objects.NotificationNormal, "", "", 0)
+
+			var got string
+			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+				b, err := os.ReadFile(out)
+				if err == nil && len(b) > 0 {
+					got = string(b)
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if got == "" {
+				t.Fatalf("notification command never wrote %s", out)
+			}
+			if strings.ContainsAny(got, "$") {
+				t.Fatalf("%s was not expanded: command received %q", tc.macro, got)
+			}
+			if tc.macro != "$TIMET$" {
+				return
+			}
+			ts, err := strconv.ParseInt(got, 10, 64)
+			if err != nil {
+				t.Fatalf("$TIMET$ expanded to non-numeric %q", got)
+			}
+			if ts < before || ts > time.Now().Add(time.Second).Unix() {
+				t.Fatalf("$TIMET$ expanded to %d, want a timestamp near now", ts)
+			}
+		})
 	}
 }
