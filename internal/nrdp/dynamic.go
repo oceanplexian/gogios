@@ -81,6 +81,15 @@ func dynamicServiceNotificationCriteria(servicename string) string {
 }
 
 // DynamicTracker manages auto-created NRDP hosts and services with TTL-based pruning.
+//
+// LOCK ORDER (do not invert): store.Mu before d.mu.
+// EnsureHost/EnsureService are called with store.Mu already held by the
+// scheduler's result path and then take d.mu. Every other method that needs
+// both locks must acquire them in that same order. An inverted Prune()
+// (d.mu then store.Mu) deadlocked the live daemon for ~22h on 2026-09-01:
+// the pruner held d.mu waiting for store.Mu while the scheduler held store.Mu
+// inside EnsureService waiting for d.mu; every livestatus query then blocked
+// behind store.Mu and passive results were dropped by the million.
 type DynamicTracker struct {
 	mu       sync.Mutex
 	records  map[string]time.Time // key = "hostname" or "hostname\tservicename"
@@ -337,16 +346,17 @@ func (d *DynamicTracker) TouchRecord(hostname, servicename string) {
 }
 
 // Prune removes dynamic hosts and services that have not been seen within the TTL.
-// It acquires store.Mu write lock internally.
+// It acquires the store.Mu write lock and then d.mu internally, following the
+// tracker-wide store.Mu -> d.mu lock order (see the DynamicTracker doc comment).
 func (d *DynamicTracker) Prune() {
 	cutoff := time.Now().Add(-d.ttl)
 	var prunedHosts, prunedServices int
 
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
 	d.store.Mu.Lock()
 	defer d.store.Mu.Unlock()
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
 
 	// Seed pass: adopt dynamic objects that exist in the store but have no
 	// tracker record.

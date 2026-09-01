@@ -795,3 +795,74 @@ func TestHealLoadedObjectsPreservesUnseenServicesInGeneratedConfig(t *testing.T)
 		t.Fatalf("startup inventory lost dependency for unseen service:\n%s", cfg)
 	}
 }
+
+// TestPruneConcurrentWithEnsureServiceDoesNotDeadlock is the regression
+// guard for the 2026-09-01 outage: Prune held d.mu while waiting for
+// store.Mu at the same time the scheduler's NRDP result path held store.Mu
+// inside EnsureService waiting for d.mu. The ABBA inversion froze the whole
+// daemon (all 1810 services, livestatus, and every passive result) for ~22
+// hours with no detection. Both sides now take store.Mu -> d.mu; hammering
+// them against each other must always drain.
+func TestPruneConcurrentWithEnsureServiceDoesNotDeadlock(t *testing.T) {
+	tracker, store := newTracker(t)
+
+	// A short TTL keeps the pruner's delete path hot so the two sides
+	// genuinely contend instead of politely idling.
+	tracker.ttl = 50 * time.Millisecond
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	const writers = 8
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				host := fmt.Sprintf("abba-%02d-%03d", idx, i%16)
+				store.Mu.Lock()
+				tracker.EnsureService(host, "ping")
+				store.Mu.Unlock()
+			}
+		}(w)
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			tracker.Prune()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	// Hammer for a few seconds, then ask everyone to stop.
+	time.Sleep(3 * time.Second)
+	close(stop)
+
+	select {
+	case <-done:
+		// No deadlock: all goroutines drained.
+	case <-time.After(20 * time.Second):
+		// Leaked goroutines die with the test process; fail loudly first.
+		close(stop)
+		t.Fatal("EnsureService/Prune contention did not drain within 20s: " +
+			"store.Mu -> d.mu lock order was likely inverted (2026-09-01 outage class)")
+	}
+}
