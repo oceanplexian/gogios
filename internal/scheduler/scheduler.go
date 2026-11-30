@@ -3,6 +3,7 @@ package scheduler
 import (
 	"container/heap"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/oceanplexian/gogios/internal/objects"
@@ -12,6 +13,9 @@ import (
 type Scheduler struct {
 	cfg      *objects.Config
 	queue    EventQueue
+	queueMu  sync.Mutex
+	pending  map[checkKey]*Event
+	wakeCh   chan struct{}
 	hosts    map[string]*objects.Host
 	services map[string]map[string]*objects.Service // host -> svc desc -> *Service
 
@@ -20,8 +24,8 @@ type Scheduler struct {
 	stopCh    chan struct{}
 
 	// Callbacks set by the application
-	OnRunServiceCheck       func(svc *objects.Service, options int)
-	OnRunHostCheck          func(host *objects.Host, options int)
+	OnRunServiceCheck       func(svc *objects.Service, options int) bool
+	OnRunHostCheck          func(host *objects.Host, options int) bool
 	OnStatusSave            func()
 	OnRetentionSave         func()
 	OnLogRotation           func()
@@ -39,6 +43,16 @@ type Scheduler struct {
 	resultBatch []*objects.CheckResult
 }
 
+type checkKey struct {
+	kind          int
+	forced        bool
+	host, service string
+}
+
+func (e *Event) checkKey() checkKey {
+	return checkKey{kind: e.Type, forced: e.CheckOptions&objects.CheckOptionForceExecution != 0, host: e.HostName, service: e.ServiceDescription}
+}
+
 // Command represents an external command sent to the scheduler.
 type Command struct {
 	Name string
@@ -49,12 +63,14 @@ type Command struct {
 func New(cfg *objects.Config, hosts []*objects.Host, services []*objects.Service, resultCh chan *objects.CheckResult) *Scheduler {
 	s := &Scheduler{
 		cfg:         cfg,
+		pending:     make(map[checkKey]*Event),
+		wakeCh:      make(chan struct{}, 1),
 		hosts:       make(map[string]*objects.Host, len(hosts)),
 		services:    make(map[string]map[string]*objects.Service),
 		resultCh:    resultCh,
 		commandCh:   make(chan Command, 100),
 		stopCh:      make(chan struct{}),
-		resultBatch: make([]*objects.CheckResult, 0, 1024),
+		resultBatch: make([]*objects.CheckResult, 0, maxResultBatch),
 	}
 
 	for _, h := range hosts {
@@ -76,12 +92,11 @@ func New(cfg *objects.Config, hosts []*objects.Host, services []*objects.Service
 // Init schedules all initial checks and recurring events, then returns.
 func (s *Scheduler) Init(hosts []*objects.Host, services []*objects.Service) {
 	now := time.Now()
-	heap.Init(&s.queue)
 
 	// Schedule initial checks
 	checkEvents, _ := InitTimingLoop(s.cfg, services, hosts, now)
 	for _, e := range checkEvents {
-		heap.Push(&s.queue, e)
+		s.AddEvent(e)
 	}
 
 	// Schedule recurring system events
@@ -98,7 +113,7 @@ func (s *Scheduler) Init(hosts []*objects.Host, services []*objects.Service) {
 		s.cfg.AutoReschedulingEnabled,
 	)
 	for _, e := range recurring {
-		heap.Push(&s.queue, e)
+		s.AddEvent(e)
 	}
 }
 
@@ -121,40 +136,18 @@ func (s *Scheduler) Stop() {
 func (s *Scheduler) Run() {
 	s.lastTimeChange = time.Now()
 	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
 
 	for {
-		// Calculate wait time for next event.
-		if s.queue.Len() > 0 {
-			wait := time.Until(s.queue[0].RunTime)
-			if wait < 0 {
-				wait = 0
-			}
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer.Reset(wait)
-		} else {
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer.Reset(time.Second)
-		}
-
+		timer.Reset(s.nextWait())
 		select {
 		case <-s.stopCh:
-			timer.Stop()
 			return
 
 		case cr := <-s.resultCh:
-			// Drain all available results into a batch.
+			// Limit each batch so passive input cannot starve due events.
 			s.resultBatch = append(s.resultBatch[:0], cr)
-			for {
+			for len(s.resultBatch) < maxResultBatch {
 				select {
 				case cr2 := <-s.resultCh:
 					s.resultBatch = append(s.resultBatch, cr2)
@@ -168,15 +161,21 @@ func (s *Scheduler) Run() {
 		case cmd := <-s.commandCh:
 			s.handleCommand(cmd)
 
+		case <-s.wakeCh:
+			// A newly queued command may have moved the next deadline.
+
 		case <-timer.C:
 			s.fireReadyEvents()
 		}
 	}
 }
 
+const maxResultBatch = 1024
+
 // processResultBatch dispatches a batch of results using the batch callback
 // if available, otherwise falls back to individual processing.
 func (s *Scheduler) processResultBatch(batch []*objects.CheckResult) {
+	defer clear(batch)
 	if s.OnProcessResults != nil {
 		s.OnProcessResults(batch)
 		return
@@ -193,17 +192,16 @@ func (s *Scheduler) processResultBatch(batch []*objects.CheckResult) {
 // during long dispatch bursts.
 func (s *Scheduler) drainResults() {
 	s.resultBatch = s.resultBatch[:0]
-	for {
+	for len(s.resultBatch) < maxResultBatch {
 		select {
 		case cr := <-s.resultCh:
 			s.resultBatch = append(s.resultBatch, cr)
 		default:
-			if len(s.resultBatch) > 0 {
-				s.processResultBatch(s.resultBatch)
-			}
+			s.processResultBatch(s.resultBatch)
 			return
 		}
 	}
+	s.processResultBatch(s.resultBatch)
 }
 
 // drainInterval controls how often fireReadyEvents pauses to drain pending
@@ -228,54 +226,34 @@ func (s *Scheduler) fireReadyEvents() {
 	s.lastTimeChange = now
 
 	dispatched := 0
-	for s.queue.Len() > 0 {
-		next := s.queue[0]
-		if next.RunTime.After(now.Add(tolerance)) {
-			break
-		}
-
-		// Periodically drain results to keep workers from stalling.
-		if dispatched > 0 && dispatched%drainInterval == 0 {
+	for next := s.popReady(now.Add(tolerance)); next != nil; next = s.popReady(now.Add(tolerance)) {
+		dispatched++
+		if dispatched%drainInterval == 0 {
 			s.drainResults()
 		}
 
-		// Drop a service/host check whose previous execution is still in
-		// flight. Launching a second concurrent check for the same entity is
-		// the root of runaway check storms: with no per-entity guard and an
-		// unlimited concurrency cap (max_concurrent_checks=0), a slow target
-		// (e.g. sshd MaxStartups throttling check_ssh) lets checks pile up
-		// unboundedly, and because each completed check's result schedules
-		// another "next" check, overlapping checks compound exponentially.
-		// The in-flight check's result (or checkOrphans on timeout) schedules
-		// the next check, so dropping this redundant event is safe. Mirrors
-		// Nagios's check_service_check_viability "already executing" guard.
-		if s.isExecutingNonForced(next) {
-			heap.Pop(&s.queue)
-			dispatched++
-			continue
-		}
-
-		// Check if event should run
 		if !s.shouldRunEvent(next) {
-			// Nudge the event forward
-			heap.Pop(&s.queue)
+			continue
+		}
+		if s.isExecuting(next) {
+			if next.CheckOptions&objects.CheckOptionForceExecution != 0 {
+				next.RunTime = now.Add(NudgeDuration())
+				s.AddEvent(next)
+			}
+			continue
+		}
+		if !s.handleEvent(next, now) {
 			next.RunTime = now.Add(NudgeDuration())
-			heap.Push(&s.queue, next)
-			dispatched++
+			s.AddEvent(next)
 			continue
 		}
 
-		heap.Pop(&s.queue)
-		s.handleEvent(next, now)
-		dispatched++
-
-		// Reschedule recurring events
 		if next.Recurring && next.Interval > 0 {
 			next.RunTime = next.RunTime.Add(next.Interval)
 			if next.RunTime.Before(now) {
 				next.RunTime = now.Add(next.Interval)
 			}
-			heap.Push(&s.queue, next)
+			s.AddEvent(next)
 		}
 	}
 
@@ -285,15 +263,8 @@ func (s *Scheduler) fireReadyEvents() {
 	}
 }
 
-// isExecutingNonForced reports whether a non-forced service or host check
-// event targets an entity whose previous check is still in flight. The
-// scheduler uses this to drop redundant concurrent checks for the same entity
-// (the in-flight check's result reschedules the next one). Forced checks
-// (operator-initiated) bypass the guard, matching shouldRunEvent.
-func (s *Scheduler) isExecutingNonForced(e *Event) bool {
-	if e.CheckOptions&objects.CheckOptionForceExecution != 0 {
-		return false
-	}
+// isExecuting reports whether the entity already has a check in flight.
+func (s *Scheduler) isExecuting(e *Event) bool {
 	switch e.Type {
 	case EventServiceCheck:
 		if svcMap := s.services[e.HostName]; svcMap != nil {
@@ -309,7 +280,8 @@ func (s *Scheduler) isExecutingNonForced(e *Event) bool {
 	return false
 }
 
-// shouldRunEvent gates check events based on parallel limits and enabled flags.
+// shouldRunEvent discards checks for disabled objects. A globally paused
+// scheduler keeps its pending events until the corresponding checks resume.
 func (s *Scheduler) shouldRunEvent(e *Event) bool {
 	forced := e.CheckOptions&objects.CheckOptionForceExecution != 0
 
@@ -318,73 +290,59 @@ func (s *Scheduler) shouldRunEvent(e *Event) bool {
 		if forced {
 			return true
 		}
-		if !s.cfg.ExecuteServiceChecks {
-			return false
-		}
-		// Per-service active check toggle
-		if svcMap := s.services[e.HostName]; svcMap != nil {
-			if svc := svcMap[e.ServiceDescription]; svc != nil && !svc.ActiveChecksEnabled {
-				return false
-			}
-		}
-		if s.cfg.MaxParallelServiceChecks > 0 &&
-			s.currentlyRunningServiceChecks >= s.cfg.MaxParallelServiceChecks {
-			return false
-		}
-		return true
+		svc := s.services[e.HostName][e.ServiceDescription]
+		return svc != nil && svc.ActiveChecksEnabled && svc.CheckInterval > 0
 
 	case EventHostCheck:
 		if forced {
 			return true
 		}
-		if !s.cfg.ExecuteHostChecks {
-			return false
-		}
-		// Per-host active check toggle
-		if host := s.hosts[e.HostName]; host != nil && !host.ActiveChecksEnabled {
-			return false
-		}
-		return true
+		host := s.hosts[e.HostName]
+		return host != nil && host.ActiveChecksEnabled && host.CheckInterval > 0
 
 	default:
 		return true
 	}
 }
 
-func (s *Scheduler) handleEvent(e *Event, now time.Time) {
+// handleEvent returns false when a due check must be retried after backpressure.
+func (s *Scheduler) handleEvent(e *Event, now time.Time) bool {
+	forced := e.CheckOptions&objects.CheckOptionForceExecution != 0
 	switch e.Type {
 	case EventServiceCheck:
-		svcMap := s.services[e.HostName]
-		if svcMap == nil {
-			return
+		svc := s.services[e.HostName][e.ServiceDescription]
+		if svc == nil || s.OnRunServiceCheck == nil {
+			return true
 		}
-		svc := svcMap[e.ServiceDescription]
-		if svc == nil {
-			return
+		if !forced && !s.cfg.ExecuteServiceChecks {
+			return false
 		}
-		svc.Latency = now.Sub(e.RunTime).Seconds()
-		if svc.Latency < 0 {
-			svc.Latency = 0
+		if s.cfg.MaxParallelServiceChecks > 0 &&
+			s.currentlyRunningServiceChecks >= s.cfg.MaxParallelServiceChecks {
+			return false
 		}
-		s.currentlyRunningServiceChecks++
+		svc.Latency = max(0, now.Sub(e.RunTime).Seconds())
+		if !s.OnRunServiceCheck(svc, e.CheckOptions) {
+			return false
+		}
+		svc.NextCheck = e.RunTime
 		svc.IsExecuting = true
-		if s.OnRunServiceCheck != nil {
-			s.OnRunServiceCheck(svc, e.CheckOptions)
-		}
+		s.currentlyRunningServiceChecks++
 
 	case EventHostCheck:
 		host := s.hosts[e.HostName]
-		if host == nil {
-			return
+		if host == nil || s.OnRunHostCheck == nil {
+			return true
 		}
-		host.Latency = now.Sub(e.RunTime).Seconds()
-		if host.Latency < 0 {
-			host.Latency = 0
+		if !forced && !s.cfg.ExecuteHostChecks {
+			return false
 		}
+		host.Latency = max(0, now.Sub(e.RunTime).Seconds())
+		if !s.OnRunHostCheck(host, e.CheckOptions) {
+			return false
+		}
+		host.NextCheck = e.RunTime
 		host.IsExecuting = true
-		if s.OnRunHostCheck != nil {
-			s.OnRunHostCheck(host, e.CheckOptions)
-		}
 
 	case EventStatusSave:
 		if s.OnStatusSave != nil {
@@ -423,6 +381,7 @@ func (s *Scheduler) handleEvent(e *Event, now time.Time) {
 		// In Go, results come via channel, so this is mostly a no-op.
 		// Could be used to check for external check result files.
 	}
+	return true
 }
 
 func (s *Scheduler) handleCommand(cmd Command) {
@@ -452,9 +411,9 @@ func (s *Scheduler) checkOrphans(now time.Time) {
 				expected := svc.NextCheck.Add(time.Duration(svc.Latency*float64(time.Second)) + svcTimeout + reaperSlack)
 				if expected.Before(now) {
 					svc.IsExecuting = false
-					s.currentlyRunningServiceChecks--
+					s.DecrementRunningServiceChecks()
 					svc.NextCheck = now
-					heap.Push(&s.queue, &Event{
+					s.AddEvent(&Event{
 						Type:               EventServiceCheck,
 						RunTime:            now,
 						HostName:           svc.Host.Name,
@@ -479,7 +438,7 @@ func (s *Scheduler) checkOrphans(now time.Time) {
 				log.Printf("Limbo service detected: %s/%s next_check=%v — re-queuing",
 					svc.Host.Name, svc.Description, svc.NextCheck)
 				svc.NextCheck = now
-				heap.Push(&s.queue, &Event{
+				s.AddEvent(&Event{
 					Type:               EventServiceCheck,
 					RunTime:            now,
 					HostName:           svc.Host.Name,
@@ -496,7 +455,7 @@ func (s *Scheduler) checkOrphans(now time.Time) {
 			if expected.Before(now) {
 				host.IsExecuting = false
 				host.NextCheck = now
-				heap.Push(&s.queue, &Event{
+				s.AddEvent(&Event{
 					Type:         EventHostCheck,
 					RunTime:      now,
 					HostName:     host.Name,
@@ -519,7 +478,7 @@ func (s *Scheduler) checkOrphans(now time.Time) {
 			log.Printf("Limbo host detected: %s next_check=%v — re-queuing",
 				host.Name, host.NextCheck)
 			host.NextCheck = now
-			heap.Push(&s.queue, &Event{
+			s.AddEvent(&Event{
 				Type:         EventHostCheck,
 				RunTime:      now,
 				HostName:     host.Name,
@@ -531,6 +490,8 @@ func (s *Scheduler) checkOrphans(now time.Time) {
 
 // compensateTimeChange adjusts all events when a system time change is detected.
 func (s *Scheduler) compensateTimeChange(now time.Time) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
 	for _, e := range s.queue {
 		if e.RunTime.After(now.Add(5 * time.Minute)) {
 			// Event is too far in the future, bring it back
@@ -559,13 +520,52 @@ func (s *Scheduler) RegisterService(svc *objects.Service) {
 	s.services[svc.Host.Name][svc.Description] = svc
 }
 
-// AddEvent adds an event to the queue.
+// AddEvent keeps the earliest regular check and the earliest forced check
+// for each object.
 func (s *Scheduler) AddEvent(e *Event) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if e.Type == EventHostCheck || e.Type == EventServiceCheck {
+		key := e.checkKey()
+		if previous := s.pending[key]; previous != nil {
+			if !e.RunTime.Before(previous.RunTime) {
+				return
+			}
+			heap.Remove(&s.queue, previous.index)
+		}
+		s.pending[key] = e
+	}
 	heap.Push(&s.queue, e)
+	select {
+	case s.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Scheduler) nextWait() time.Duration {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if s.queue.Len() == 0 {
+		return time.Second
+	}
+	return max(0, time.Until(s.queue[0].RunTime))
+}
+
+func (s *Scheduler) popReady(cutoff time.Time) *Event {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if s.queue.Len() == 0 || s.queue[0].RunTime.After(cutoff) {
+		return nil
+	}
+	e := heap.Pop(&s.queue).(*Event)
+	delete(s.pending, e.checkKey())
+	return e
 }
 
 // QueueLen returns the number of events in the queue.
 func (s *Scheduler) QueueLen() int {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
 	return s.queue.Len()
 }
 

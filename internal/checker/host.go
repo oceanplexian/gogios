@@ -40,7 +40,10 @@ func (h *HostResultHandler) HandleResult(host *objects.Host, cr *objects.CheckRe
 	}
 
 	// Bookkeeping
-	host.IsExecuting = false
+	host.CheckType = cr.CheckType
+	if cr.CheckType == objects.CheckTypeActive {
+		host.IsExecuting = false
+	}
 	host.Latency = cr.Latency
 	host.ExecutionTime = cr.ExecutionTime
 	host.LastCheck = cr.StartTime
@@ -183,11 +186,13 @@ func (h *HostResultHandler) HandleResult(host *objects.Host, cr *objects.CheckRe
 		}
 	}
 
-	// Calculate next check time
-	if newState == objects.HostUp || host.StateType == objects.StateTypeHard {
-		host.NextCheck = now.Add(h.normalCheckWindow(host))
-	} else {
-		host.NextCheck = now.Add(h.retryCheckWindow(host))
+	if cr.CheckType == objects.CheckTypeActive {
+		// Calculate next check time
+		if newState == objects.HostUp || host.StateType == objects.StateTypeHard {
+			host.NextCheck = now.Add(h.normalCheckWindow(host))
+		} else {
+			host.NextCheck = now.Add(h.retryCheckWindow(host))
+		}
 	}
 
 	// Propagate checks to parent/child hosts on state changes

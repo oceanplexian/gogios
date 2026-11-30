@@ -4,13 +4,11 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -26,7 +24,7 @@ var ErrCheckTimeout = errors.New("check timed out")
 // pgrp on timeout without disturbing the long-lived worker. The subshell's
 // PID is written to fd 3 (a dedicated control pipe) before wait(), so the
 // timeout can target the in-flight check immediately. After wait() returns,
-// the sentinel line carries the subshell's exit status and the worker loops
+// a newline followed by the sentinel line carries the subshell's exit status and the worker loops
 // to the next command.
 //
 // Most checks run inside a fresh PID namespace via util-linux `unshare`.
@@ -35,7 +33,8 @@ var ErrCheckTimeout = errors.New("check timed out")
 // tears down the namespace — every plugin descendant dies and is reaped
 // inside the namespace. No reparenting to PID 1, no orphan zombies.
 //
-// Raw ICMP tools are the exception. fping and ping derive the ICMP echo ID
+// Process inventory checks need to see the daemon PID namespace.
+// Raw ICMP tools also run in that namespace. fping and ping derive the ICMP echo ID
 // from their PID. Giving every concurrent check an independent PID namespace
 // makes them reuse the same small PID and therefore the same echo ID on the
 // shared network namespace. Replies then leak between checks, so an
@@ -67,50 +66,49 @@ while IFS=$'\t' read -r mode c; do
   pid=$!
   printf '%d\n' "$pid" >&3
   wait "$pid" 2>/dev/null
-  printf '%s %d\n' "$s" $?
+  printf '\n%s %d\n' "$s" $?
 done`
 
-var rawICMPExecutables = map[string]struct{}{
+var sharedPIDExecutables = map[string]struct{}{
 	"check_fping": {},
 	"check_icmp":  {},
 	"check_ping":  {},
+	"check_procs": {},
 	"fping":       {},
 	"fping6":      {},
 	"ping":        {},
 	"ping6":       {},
 }
 
-// requiresSharedPIDNamespace reports whether command may launch a raw ICMP
-// utility whose wire identifier is derived from its PID. It deliberately
+// requiresSharedPIDNamespace reports whether a command needs the daemon PID
+// namespace for process inventory or unique ICMP echo IDs. It deliberately
 // scans every shell word so wrappers such as timeout, sudo, and env are safe.
 // A false positive only gives up PID-namespace isolation for that check; its
 // process group still provides bounded timeout cleanup.
 func requiresSharedPIDNamespace(command string) bool {
 	for _, field := range strings.Fields(command) {
 		field = strings.Trim(field, "\\\"'();|&")
-		if _, ok := rawICMPExecutables[filepath.Base(field)]; ok {
+		if _, ok := sharedPIDExecutables[filepath.Base(field)]; ok {
 			return true
 		}
 	}
 	return false
 }
 
-// shellWorker manages a single persistent /bin/sh process that executes
-// commands via pipe. Each command runs in its own session/process group
-// (setsid in the loop) and the subshell PID is reported via a dedicated
-// control pipe (fd 3 in the child) so timeouts target only the in-flight
-// check, not the worker itself.
+// shellWorker manages a persistent bash process with a control pipe for
+// process-group IDs and a separate output pipe for check results.
 type shellWorker struct {
 	cmd      *exec.Cmd
-	stdin    io.WriteCloser
+	stdin    *os.File
 	stdout   *bufio.Scanner
+	outFile  *os.File
 	ctl      *bufio.Reader
 	ctlFile  *os.File
 	sentinel string
 	alive    bool
 }
 
-// newShellWorker starts a persistent /bin/sh process running the read-eval loop.
+// newShellWorker starts a persistent bash process running the read-eval loop.
 func newShellWorker(sentinel string) (*shellWorker, error) {
 	ctlR, ctlW, err := os.Pipe()
 	if err != nil {
@@ -150,8 +148,9 @@ func newShellWorker(sentinel string) (*shellWorker, error) {
 
 	return &shellWorker{
 		cmd:      cmd,
-		stdin:    stdin,
+		stdin:    stdin.(*os.File),
 		stdout:   scanner,
+		outFile:  stdout.(*os.File),
 		ctl:      bufio.NewReader(ctlR),
 		ctlFile:  ctlR,
 		sentinel: sentinel,
@@ -159,93 +158,114 @@ func newShellWorker(sentinel string) (*shellWorker, error) {
 	}, nil
 }
 
-// Run sends a command to the persistent shell and reads output until the
-// sentinel line. Returns the captured output, the subshell's exit code, and
-// any error. On timeout, only the subshell's process group is killed — the
-// worker stays alive — and the returned error is ErrCheckTimeout.
-func (sw *shellWorker) Run(command string, timeout time.Duration) (output string, exitCode int, err error) {
+// Run enforces a deadline on the entire exchange, including the worker's
+// acknowledgement and completion frame. Killing a plugin alone cannot
+// unblock a reader if the worker lost the frame or never reaped the plugin.
+func (sw *shellWorker) Run(command string, timeout time.Duration) (string, int, error) {
 	if !sw.alive {
 		return "", -1, fmt.Errorf("shell worker is dead")
 	}
 
-	// Send the execution mode and command to the worker. Raw ICMP tools must
-	// share gogios's PID namespace so concurrent processes have unique PIDs
-	// and therefore unique ICMP echo identifiers.
+	deadline := time.Now().Add(timeout)
+	// Give bash a short window to reap a killed plugin and report its status.
+	const reapGrace = time.Second
+	if err := sw.stdin.SetWriteDeadline(deadline); err != nil {
+		return sw.fail(0, err)
+	}
+	if err := sw.ctlFile.SetReadDeadline(deadline); err != nil {
+		return sw.fail(0, err)
+	}
+	if err := sw.outFile.SetReadDeadline(deadline.Add(reapGrace)); err != nil {
+		return sw.fail(0, err)
+	}
+
 	mode := "pidns"
 	if requiresSharedPIDNamespace(command) {
 		mode = "shared-pid"
 	}
-	_, err = fmt.Fprintf(sw.stdin, "%s\t%s\n", mode, command)
-	if err != nil {
-		sw.alive = false
-		return "", -1, fmt.Errorf("write command: %w", err)
+	if _, err := fmt.Fprintf(sw.stdin, "%s\t%s\n", mode, command); err != nil {
+		return sw.fail(0, fmt.Errorf("write command: %w", err))
 	}
-
-	// Read the subshell PID from the control pipe. The worker writes this
-	// immediately after backgrounding the subshell, before wait().
 	pidLine, err := sw.ctl.ReadString('\n')
 	if err != nil {
-		sw.alive = false
-		return "", -1, fmt.Errorf("read subshell pid: %w", err)
+		return sw.fail(0, fmt.Errorf("read subshell pid: %w", err))
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(pidLine))
-	if err != nil {
-		sw.alive = false
-		return "", -1, fmt.Errorf("parse subshell pid %q: %w", pidLine, err)
+	if err != nil || pid <= 0 {
+		return sw.fail(0, fmt.Errorf("invalid subshell pid %q", pidLine))
 	}
 
-	// Arm timeout: kill only the subshell's process group (setsid'd, so
-	// pgid == pid). The worker keeps running, reports the (signal-induced)
-	// exit code via the sentinel, and is ready for the next command.
-	var timedOut atomic.Bool
-	timer := time.AfterFunc(timeout, func() {
-		timedOut.Store(true)
+	killed := make(chan struct{})
+	timer := time.AfterFunc(time.Until(deadline), func() {
 		syscall.Kill(-pid, syscall.SIGKILL)
+		close(killed)
 	})
-
-	var b strings.Builder
+	var output strings.Builder
+	var previous string
+	havePrevious := false
 	sentinelPrefix := sw.sentinel + " "
 	for sw.stdout.Scan() {
 		line := sw.stdout.Text()
 		if strings.HasPrefix(line, sentinelPrefix) {
-			timer.Stop()
-			codeStr := line[len(sentinelPrefix):]
-			code, parseErr := strconv.Atoi(codeStr)
-			if parseErr != nil {
-				code = 2
+			timedOut := !timer.Stop()
+			if timedOut {
+				<-killed
 			}
-			out := b.String()
-			if len(out) > 8192 {
-				out = out[:8192]
+			code, err := strconv.Atoi(strings.TrimPrefix(line, sentinelPrefix))
+			if err != nil {
+				return sw.fail(pid, fmt.Errorf("invalid check completion frame"))
 			}
-			if timedOut.Load() {
-				return out, 2, ErrCheckTimeout
+			// A blank line immediately before the sentinel is the separator
+			// emitted by bash when the plugin ended with a newline.
+			if previous != "" {
+				appendOutput(&output, previous, output.Len() > 0)
 			}
-			return out, code, nil
+			if timedOut {
+				return output.String(), 2, ErrCheckTimeout
+			}
+			return output.String(), code, nil
 		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
+		if havePrevious {
+			appendOutput(&output, previous, output.Len() > 0)
 		}
-		b.WriteString(line)
+		previous, havePrevious = line, true
 	}
 
-	// Scanner stopped — worker died unexpectedly.
-	timer.Stop()
-	sw.alive = false
-	if sw.cmd.ProcessState == nil {
-		sw.cmd.Wait()
+	if !timer.Stop() {
+		<-killed
 	}
-	return "", -1, fmt.Errorf("shell exited unexpectedly")
+	err = sw.stdout.Err()
+	if err == nil {
+		err = errors.New("shell closed output before check completion")
+	}
+	return sw.fail(pid, err)
+}
+
+func appendOutput(output *strings.Builder, line string, separator bool) {
+	if separator && output.Len() < 8192 {
+		output.WriteByte('\n')
+	}
+	output.WriteString(line[:min(len(line), 8192-output.Len())])
+}
+
+func (sw *shellWorker) fail(pid int, err error) (string, int, error) {
+	if pid > 0 {
+		syscall.Kill(-pid, syscall.SIGKILL)
+	}
+	sw.Close()
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return "", 2, ErrCheckTimeout
+	}
+	return "", -1, err
 }
 
 // Close kills the worker's process group and waits for cleanup.
 func (sw *shellWorker) Close() {
-	if sw.cmd.Process != nil {
-		syscall.Kill(-sw.cmd.Process.Pid, syscall.SIGKILL)
-		sw.cmd.Wait()
-	}
-	if sw.ctlFile != nil {
-		sw.ctlFile.Close()
+	if !sw.alive {
+		return
 	}
 	sw.alive = false
+	sw.ctlFile.Close()
+	syscall.Kill(-sw.cmd.Process.Pid, syscall.SIGKILL)
+	sw.cmd.Wait() // closes the stdin and stdout pipes
 }

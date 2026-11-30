@@ -553,9 +553,9 @@ func runDaemon(configFile string, daemonMode bool, verbosity int) {
 	sched := scheduler.New(cfg, store.Hosts, store.Services, resultCh)
 
 	// Wire up scheduler callbacks
-	sched.OnRunServiceCheck = func(svc *objects.Service, options int) {
+	sched.OnRunServiceCheck = func(svc *objects.Service, options int) bool {
 		if svc.CheckCommand == nil {
-			return
+			return true
 		}
 		var args []string
 		if svc.CheckCommandArgs != "" {
@@ -564,10 +564,10 @@ func runDaemon(configFile string, daemonMode bool, verbosity int) {
 		rawCmd := svc.CheckCommand.CommandLine
 		expanded := macroExpander.Expand(rawCmd, svc.Host, svc, args)
 		timeout := time.Duration(cfg.ServiceCheckTimeout) * time.Second
-		executor.Submit(svc.Host.Name, svc.Description, expanded, timeout, options, objects.CheckTypeActive, svc.Latency)
+		return executor.Submit(svc.Host.Name, svc.Description, expanded, timeout, options, objects.CheckTypeActive, svc.Latency)
 	}
 
-	sched.OnRunHostCheck = func(host *objects.Host, options int) {
+	sched.OnRunHostCheck = func(host *objects.Host, options int) bool {
 		if host.CheckCommand == nil {
 			// Hosts without check commands are assumed UP
 			resultCh <- &objects.CheckResult{
@@ -581,9 +581,8 @@ func runDaemon(configFile string, daemonMode bool, verbosity int) {
 				ExitedOK:     true,
 				Latency:      host.Latency,
 			}
-			return
+			return true
 		}
-		checker.AdjustHostCheckAttempt(host)
 		var args []string
 		if host.CheckCommandArgs != "" {
 			args = strings.Split(host.CheckCommandArgs, "!")
@@ -591,7 +590,11 @@ func runDaemon(configFile string, daemonMode bool, verbosity int) {
 		rawCmd := host.CheckCommand.CommandLine
 		expanded := macroExpander.Expand(rawCmd, host, nil, args)
 		timeout := time.Duration(cfg.HostCheckTimeout) * time.Second
-		executor.Submit(host.Name, "", expanded, timeout, options, objects.CheckTypeActive, host.Latency)
+		if !executor.Submit(host.Name, "", expanded, timeout, options, objects.CheckTypeActive, host.Latency) {
+			return false
+		}
+		checker.AdjustHostCheckAttempt(host)
+		return true
 	}
 
 	// Batch result processing — takes the write lock once for the whole batch
@@ -656,8 +659,17 @@ func runDaemon(configFile string, daemonMode bool, verbosity int) {
 						downtimeMgr.CheckPendingFlexHostDowntime(host.Name, host.CurrentState)
 					}
 				}
+				active := cr.CheckType == objects.CheckTypeActive
+				if active {
+					if svc.IsExecuting {
+						sched.DecrementRunningServiceChecks()
+					}
+					globalState.ServiceChecks++
+					if svc.ActiveChecksEnabled && completedScheduledCheck(cr) {
+						globalState.LastActiveServiceCheck = cr.FinishTime
+					}
+				}
 				svcHandler.HandleResult(svc, cr)
-				sched.DecrementRunningServiceChecks()
 
 				nagLogger.LogVerbose(logging.VerboseChecks, "CHECK RESULT: %s;%s;%s;%d;%.3fs;%s",
 					cr.HostName, cr.ServiceDescription,
@@ -666,16 +678,25 @@ func runDaemon(configFile string, daemonMode bool, verbosity int) {
 
 				downtimeMgr.CheckPendingFlexServiceDowntime(cr.HostName, cr.ServiceDescription, svc.CurrentState)
 
-				sched.AddEvent(&scheduler.Event{
-					Type:               scheduler.EventServiceCheck,
-					RunTime:            svc.NextCheck,
-					HostName:           cr.HostName,
-					ServiceDescription: cr.ServiceDescription,
-				})
+				if active && svc.ActiveChecksEnabled && svc.CheckInterval > 0 {
+					sched.AddEvent(&scheduler.Event{
+						Type:               scheduler.EventServiceCheck,
+						RunTime:            svc.NextCheck,
+						HostName:           cr.HostName,
+						ServiceDescription: cr.ServiceDescription,
+					})
+				}
 			} else {
 				host := store.GetHost(cr.HostName)
 				if host == nil {
 					continue
+				}
+				active := cr.CheckType == objects.CheckTypeActive
+				if active {
+					globalState.HostChecks++
+					if host.ActiveChecksEnabled && host.CheckCommand != nil && completedScheduledCheck(cr) {
+						globalState.LastActiveHostCheck = cr.FinishTime
+					}
 				}
 				hostHandler.HandleResult(host, cr)
 
@@ -888,13 +909,11 @@ func runDaemon(configFile string, daemonMode bool, verbosity int) {
 			nrdpTracker.SetHostCheckCommand(mainCfg.NRDPDynamicHostCheckCommand)
 			nrdpTracker.OnScheduleHost = func(host *objects.Host) {
 				sched.RegisterHost(host)
-				host.NextCheck = time.Now().Add(time.Duration(host.CheckInterval*float64(cfg.IntervalLength)) * time.Second)
+				host.NextCheck = time.Now().Add(time.Duration(host.CheckInterval * float64(cfg.IntervalLength) * float64(time.Second)))
 				sched.AddEvent(&scheduler.Event{
-					Type:      scheduler.EventHostCheck,
-					RunTime:   host.NextCheck,
-					HostName:  host.Name,
-					Recurring: true,
-					Interval:  time.Duration(host.CheckInterval*float64(cfg.IntervalLength)) * time.Second,
+					Type:     scheduler.EventHostCheck,
+					RunTime:  host.NextCheck,
+					HostName: host.Name,
 				})
 			}
 		}
@@ -1006,6 +1025,13 @@ func runDaemon(configFile string, daemonMode bool, verbosity int) {
 }
 
 // registerCommandHandlers wires up the most common external commands.
+// A timed-out plugin or a passive freshness fallback does not prove that
+// scheduled checks can run to completion.
+func completedScheduledCheck(cr *objects.CheckResult) bool {
+	return cr.ExitedOK && !cr.EarlyTimeout && cr.ReturnCode >= 0 && cr.ReturnCode <= 3 &&
+		cr.CheckOptions&objects.CheckOptionForceExecution == 0
+}
+
 func registerCommandHandlers(
 	p *extcmd.Processor,
 	store *objects.ObjectStore,
@@ -1422,6 +1448,9 @@ func registerCommandHandlers(
 		hst := store.GetHost(cmd.Args[0])
 		if hst != nil {
 			hst.ActiveChecksEnabled = true
+			if hst.CheckInterval > 0 && !hst.IsExecuting {
+				sched.AddEvent(&scheduler.Event{Type: scheduler.EventHostCheck, RunTime: time.Now(), HostName: hst.Name})
+			}
 		}
 		logger.Log("EXTERNAL COMMAND: ENABLE_HOST_CHECK;%s", cmd.Args[0])
 	})
@@ -1444,6 +1473,9 @@ func registerCommandHandlers(
 		svc := store.GetService(cmd.Args[0], cmd.Args[1])
 		if svc != nil {
 			svc.ActiveChecksEnabled = true
+			if svc.CheckInterval > 0 && !svc.IsExecuting {
+				sched.AddEvent(&scheduler.Event{Type: scheduler.EventServiceCheck, RunTime: time.Now(), HostName: svc.Host.Name, ServiceDescription: svc.Description})
+			}
 		}
 		logger.Log("EXTERNAL COMMAND: ENABLE_SVC_CHECK;%s;%s", cmd.Args[0], cmd.Args[1])
 	})

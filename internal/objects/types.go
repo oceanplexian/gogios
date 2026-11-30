@@ -161,6 +161,11 @@ type Contact struct {
 
 // GlobalState holds global runtime state for the Nagios process.
 type GlobalState struct {
+	HostChecks             int64
+	ServiceChecks          int64
+	LastActiveHostCheck    time.Time
+	LastActiveServiceCheck time.Time
+
 	EnableNotifications            bool
 	ExecuteServiceChecks           bool
 	ExecuteHostChecks              bool

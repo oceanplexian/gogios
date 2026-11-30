@@ -31,7 +31,10 @@ func (h *ServiceResultHandler) HandleResult(svc *objects.Service, cr *objects.Ch
 	}
 
 	// Bookkeeping
-	svc.IsExecuting = false
+	svc.CheckType = cr.CheckType
+	if cr.CheckType == objects.CheckTypeActive {
+		svc.IsExecuting = false
+	}
 	svc.Latency = cr.Latency
 	svc.ExecutionTime = cr.ExecutionTime
 	svc.LastCheck = cr.StartTime
@@ -193,11 +196,13 @@ func (h *ServiceResultHandler) HandleResult(svc *objects.Service, cr *objects.Ch
 		}
 	}
 
-	// Determine next check interval
-	if newState == objects.ServiceOK || svc.StateType == objects.StateTypeHard || hostProblem {
-		svc.NextCheck = now.Add(h.normalCheckWindow(svc))
-	} else {
-		svc.NextCheck = now.Add(h.retryCheckWindow(svc))
+	if cr.CheckType == objects.CheckTypeActive {
+		// Determine next check interval
+		if newState == objects.ServiceOK || svc.StateType == objects.StateTypeHard || hostProblem {
+			svc.NextCheck = now.Add(h.normalCheckWindow(svc))
+		} else {
+			svc.NextCheck = now.Add(h.retryCheckWindow(svc))
+		}
 	}
 
 	_ = lastHardState // suppress unused if no callbacks

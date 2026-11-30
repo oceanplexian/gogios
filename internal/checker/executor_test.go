@@ -7,55 +7,12 @@ import (
 	"github.com/oceanplexian/gogios/internal/objects"
 )
 
-func TestExecutorSubmitDoesNotBlock(t *testing.T) {
-	// Regression test for the scheduler deadlock:
-	// When more checks are submitted than the concurrency limit, Submit
-	// must not block the caller. If it did, the scheduler's event loop
-	// couldn't drain resultCh, preventing completed checks from freeing
-	// worker slots — a classic deadlock.
-	const (
-		concurrency = 4
-		numSubmits  = 20 // much more than concurrency
-	)
-
-	resultCh := make(chan *objects.CheckResult, concurrency)
-	executor := NewExecutor(concurrency, resultCh)
-
-	// Submit many checks — this must return promptly even though
-	// concurrency << numSubmits. The old blocking Submit would deadlock
-	// here because resultCh would fill up and no one would drain it.
-	done := make(chan struct{})
-	go func() {
-		for i := 0; i < numSubmits; i++ {
-			executor.Submit("host", "svc", "/usr/bin/true", 5*time.Second, 0, 0, 0)
-		}
-		close(done)
-	}()
-
-	// Submit should return within a second even with 20 submits and 4 slots,
-	// because it doesn't block on the semaphore.
-	select {
-	case <-done:
-		// good
-	case <-time.After(3 * time.Second):
-		t.Fatal("Submit blocked — possible deadlock regression")
-	}
-
-	// Now drain all results to let goroutines finish
-	for i := 0; i < numSubmits; i++ {
-		select {
-		case <-resultCh:
-		case <-time.After(30 * time.Second):
-			t.Fatalf("timed out waiting for result %d/%d", i+1, numSubmits)
-		}
-	}
-}
-
 func TestExecutorConcurrencyLimit(t *testing.T) {
 	// Verify that no more than maxConcurrent checks run simultaneously.
 	const concurrency = 4
 	resultCh := make(chan *objects.CheckResult, 100)
 	executor := NewExecutor(concurrency, resultCh)
+	defer executor.Stop()
 
 	// Submit checks that sleep briefly so we can observe concurrency
 	for i := 0; i < 12; i++ {
@@ -83,6 +40,7 @@ func TestExecutorConcurrencyLimit(t *testing.T) {
 func TestExecutorDefaultConcurrency(t *testing.T) {
 	resultCh := make(chan *objects.CheckResult, 1)
 	executor := NewExecutor(0, resultCh)
+	defer executor.Stop()
 	// 0 should default to 256 workers
 	if executor.Workers() != 256 {
 		t.Errorf("expected default concurrency 256, got %d", executor.Workers())
@@ -95,51 +53,39 @@ func TestExecutorWorkerPoolProcessesAllJobs(t *testing.T) {
 	resultCh := make(chan *objects.CheckResult, numJobs)
 	executor := NewExecutor(8, resultCh)
 
-	for i := 0; i < numJobs; i++ {
-		executor.Submit("host", "svc", "/usr/bin/true", 5*time.Second, 0, 0, 0)
-	}
-
-	received := 0
+	defer executor.Stop()
+	submitted, received := 0, 0
+	deadline := time.After(10 * time.Second)
 	for received < numJobs {
+		for submitted < numJobs && executor.Submit("host", "svc", "/usr/bin/true", 5*time.Second, 0, 0, 0) {
+			submitted++
+		}
 		select {
 		case <-resultCh:
 			received++
-		case <-time.After(30 * time.Second):
-			t.Fatalf("timed out: got %d/%d results", received, numJobs)
+		case <-deadline:
+			t.Fatalf("timed out: submitted %d, received %d/%d results", submitted, received, numJobs)
 		}
 	}
 }
 
 func TestExecutorOverflowDoesNotBlock(t *testing.T) {
-	// When job channel is full, Submit should not block (uses overflow goroutine)
-	const concurrency = 2
-	resultCh := make(chan *objects.CheckResult, 1)
-	executor := NewExecutor(concurrency, resultCh)
-
-	// Fill up the job channel buffer (concurrency*4 = 8) plus workers (2)
-	// by submitting jobs that sleep
-	numJobs := concurrency*4 + concurrency + 10 // more than buffer + workers
-	done := make(chan struct{})
-	go func() {
-		for i := 0; i < numJobs; i++ {
-			executor.Submit("host", "svc", "sleep 0.5", 5*time.Second, 0, 0, 0)
-		}
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		// good - Submit returned without blocking
-	case <-time.After(3 * time.Second):
-		t.Fatal("Submit blocked when job channel was full")
+	// No workers consume this queue, so the rejection is deterministic.
+	executor := &Executor{jobCh: make(chan checkJob, 1)}
+	submit := func() bool {
+		return executor.Submit("host", "svc", "/usr/bin/true", time.Second, 0, 0, 0)
 	}
-
-	// Drain results
-	for i := 0; i < numJobs; i++ {
-		select {
-		case <-resultCh:
-		case <-time.After(30 * time.Second):
-			t.Fatalf("timed out draining result %d/%d", i+1, numJobs)
+	if !submit() {
+		t.Fatal("empty queue rejected a job")
+	}
+	done := make(chan bool, 1)
+	go func() { done <- submit() }()
+	select {
+	case accepted := <-done:
+		if accepted {
+			t.Fatal("full queue accepted a job")
 		}
+	case <-time.After(time.Second):
+		t.Fatal("Submit blocked on a full queue")
 	}
 }

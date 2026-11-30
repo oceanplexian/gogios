@@ -290,7 +290,10 @@ func dueServiceCheckScheduler(t *testing.T, isExecuting bool, opts int) (*Schedu
 	heap.Init(&s.queue)
 
 	runs := 0
-	s.OnRunServiceCheck = func(_ *objects.Service, _ int) { runs++ }
+	s.OnRunServiceCheck = func(_ *objects.Service, _ int) bool {
+		runs++
+		return true
+	}
 
 	now := time.Now()
 	s.lastTimeChange = now // avoid the time-change compensation branch
@@ -337,15 +340,14 @@ func TestFireReadyEvents_RunsServiceNotExecuting(t *testing.T) {
 	}
 }
 
-// A forced (operator-initiated) check bypasses the already-executing guard,
-// matching shouldRunEvent's forced short-circuit.
-func TestFireReadyEvents_ForcedRunsEvenIfExecuting(t *testing.T) {
+// Keep a forced check pending while another check is executing.
+func TestFireReadyEvents_ForcedWaitsForExecution(t *testing.T) {
 	s, _, runs := dueServiceCheckScheduler(t, true /*isExecuting*/, objects.CheckOptionForceExecution)
 
 	s.fireReadyEvents()
 
-	if *runs != 1 {
-		t.Errorf("expected forced check to dispatch even while executing, got %d", *runs)
+	if *runs != 0 || s.QueueLen() != 1 {
+		t.Fatalf("forced check was not deferred: ran %d, queued %d", *runs, s.QueueLen())
 	}
 }
 
@@ -392,8 +394,9 @@ func TestRegisterServiceMakesDynamicServiceDispatchable(t *testing.T) {
 	}
 	s.RegisterService(svc)
 	called := false
-	s.OnRunServiceCheck = func(got *objects.Service, options int) {
+	s.OnRunServiceCheck = func(got *objects.Service, options int) bool {
 		called = got == svc && options&objects.CheckOptionFreshnessCheck != 0
+		return true
 	}
 	s.handleEvent(&Event{
 		Type:               EventServiceCheck,
@@ -404,5 +407,33 @@ func TestRegisterServiceMakesDynamicServiceDispatchable(t *testing.T) {
 	}, time.Now())
 	if !called {
 		t.Fatal("registered dynamic service did not dispatch forced freshness check")
+	}
+}
+
+func TestDisabledServiceEventsDoNotAccumulate(t *testing.T) {
+	s, svc, runs := dueServiceCheckScheduler(t, false, 0)
+	svc.ActiveChecksEnabled = false
+	s.fireReadyEvents()
+	for range 1000 {
+		s.AddEvent(&Event{
+			Type: EventServiceCheck, RunTime: time.Now(),
+			HostName: svc.Host.Name, ServiceDescription: svc.Description,
+		})
+	}
+	if n := s.QueueLen(); n != 1 {
+		t.Fatalf("got %d queued events, want one per object", n)
+	}
+	s.fireReadyEvents()
+	if *runs != 0 || s.QueueLen() != 0 {
+		t.Fatalf("disabled service ran %d times and left %d events", *runs, s.QueueLen())
+	}
+}
+
+func TestDispatchBackpressureReschedules(t *testing.T) {
+	s, svc, _ := dueServiceCheckScheduler(t, false, 0)
+	s.OnRunServiceCheck = func(*objects.Service, int) bool { return false }
+	s.fireReadyEvents()
+	if svc.IsExecuting || s.currentlyRunningServiceChecks != 0 || s.QueueLen() != 1 {
+		t.Fatal("a rejected job must stay queued without claiming an execution slot")
 	}
 }
