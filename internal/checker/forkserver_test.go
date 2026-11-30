@@ -324,3 +324,32 @@ func TestShellWorkerStderr(t *testing.T) {
 		t.Errorf("expected stderr captured as %q, got %q", "err", output)
 	}
 }
+
+func TestShellWorkerOutputWithoutTrailingNewline(t *testing.T) {
+	sw, err := newShellWorker(testSentinel())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sw.Close()
+	// argv[0] selects the shared PID execution path so the regression also
+	// runs on CI hosts without CAP_SYS_ADMIN.
+	output, code, err := sw.Run("/bin/sh -c 'printf failure; exit 2' check_procs", time.Second)
+	if output != "failure" || code != 2 || err != nil {
+		t.Fatalf("Run = %q, %d, %v", output, code, err)
+	}
+}
+
+func TestShellWorkerDoesNotWaitForeverForCompletionFrame(t *testing.T) {
+	sw, err := newShellWorker(testSentinel())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sw.Close()
+	// The plugin exits after stopping its worker. The plugin process group
+	// can be killed, but the frozen shell never sends the completion frame.
+	command := fmt.Sprintf("/bin/sh -c 'kill -STOP %d' check_procs", sw.cmd.Process.Pid)
+	_, _, err = sw.Run(command, 200*time.Millisecond)
+	if !errors.Is(err, ErrCheckTimeout) || sw.alive {
+		t.Fatalf("Run error = %v, alive = %v, want timeout and worker retirement", err, sw.alive)
+	}
+}

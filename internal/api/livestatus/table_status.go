@@ -79,14 +79,24 @@ func statusTable() *Table {
 			"last_log_rotation": {Name: "last_log_rotation", Type: "time", Extract: func(r interface{}) interface{} {
 				return time.Time{} // not tracked
 			}},
+			"host_checks": {Name: "host_checks", Type: "int", Extract: func(r interface{}) interface{} {
+				return r.(*statusRow).p.Global.HostChecks
+			}},
+			"service_checks": {Name: "service_checks", Type: "int", Extract: func(r interface{}) interface{} {
+				return r.(*statusRow).p.Global.ServiceChecks
+			}},
+			"last_active_host_check": {Name: "last_active_host_check", Type: "time", Extract: func(r interface{}) interface{} {
+				return r.(*statusRow).p.Global.LastActiveHostCheck
+			}},
+			"last_active_service_check": {Name: "last_active_service_check", Type: "time", Extract: func(r interface{}) interface{} {
+				return r.(*statusRow).p.Global.LastActiveServiceCheck
+			}},
 			// Performance stats stubs — Thruk queries these
 			"connections":         {Name: "connections", Type: "int", Extract: func(r interface{}) interface{} { return 0 }},
 			"connections_rate":    {Name: "connections_rate", Type: "float", Extract: func(r interface{}) interface{} { return 0.0 }},
 			"requests":            {Name: "requests", Type: "int", Extract: func(r interface{}) interface{} { return 0 }},
 			"requests_rate":       {Name: "requests_rate", Type: "float", Extract: func(r interface{}) interface{} { return 0.0 }},
-			"host_checks":         {Name: "host_checks", Type: "int", Extract: func(r interface{}) interface{} { return 0 }},
 			"host_checks_rate":    {Name: "host_checks_rate", Type: "float", Extract: func(r interface{}) interface{} { return 0.0 }},
-			"service_checks":      {Name: "service_checks", Type: "int", Extract: func(r interface{}) interface{} { return 0 }},
 			"service_checks_rate": {Name: "service_checks_rate", Type: "float", Extract: func(r interface{}) interface{} { return 0.0 }},
 			"cached_log_messages": {Name: "cached_log_messages", Type: "int", Extract: func(r interface{}) interface{} { return 0 }},
 			"neb_callbacks":       {Name: "neb_callbacks", Type: "int", Extract: func(r interface{}) interface{} { return 0 }},

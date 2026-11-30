@@ -78,10 +78,9 @@ func (e *Executor) JobsRunning() int64 {
 	return e.jobsRunning.Load()
 }
 
-// Submit sends a check for async execution. If the job channel buffer
-// is full, a temporary goroutine is spawned to avoid blocking the
-// scheduler's event loop.
-func (e *Executor) Submit(hostName, svcDesc, command string, timeout time.Duration, checkOptions int, checkType int, latency float64) {
+// Submit queues a check without blocking the scheduler. A full queue leaves
+// ownership of the check with the caller so it can reschedule the event.
+func (e *Executor) Submit(hostName, svcDesc, command string, timeout time.Duration, checkOptions int, checkType int, latency float64) bool {
 	job := checkJob{
 		hostName:     hostName,
 		svcDesc:      svcDesc,
@@ -93,14 +92,13 @@ func (e *Executor) Submit(hostName, svcDesc, command string, timeout time.Durati
 	}
 	select {
 	case e.jobCh <- job:
-		// sent without blocking
+		return true
 	default:
-		// buffer full — spawn a short-lived goroutine to avoid blocking scheduler
-		go func() { e.jobCh <- job }()
+		return false
 	}
 }
 
-// Stop shuts down all workers. Blocks until all in-flight checks complete.
+// Stop closes submissions and lets workers finish queued checks.
 func (e *Executor) Stop() {
 	close(e.jobCh)
 }
@@ -209,6 +207,11 @@ func (e *Executor) runPlugin(hostName, svcDesc, command string, timeout time.Dur
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = time.Second
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
